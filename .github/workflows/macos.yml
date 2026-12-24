@@ -50,19 +50,22 @@ jobs:
           rm -rf stage dist
           mkdir -p stage dist
 
-          BIN_NAME="$(
-            cargo metadata --no-deps --format-version 1 | python3 - <<'PY'
-import json, sys
-data = json.load(sys.stdin)
-pkg = data["packages"][0]
-bins = [t["name"] for t in pkg["targets"] if "bin" in t.get("kind", [])]
-print(bins[0] if bins else pkg["name"])
-PY
-          )"
+          cargo metadata --no-deps --format-version 1 > /tmp/cargo_metadata.json
+          cat <<'PY' > /tmp/get_bin.py
+          import json
+          with open("/tmp/cargo_metadata.json", encoding="utf-8") as f:
+              data = json.load(f)
+          pkg = data["packages"][0]
+          bins = [t["name"] for t in pkg["targets"] if "bin" in t.get("kind", [])]
+          print(bins[0] if bins else pkg["name"])
+          PY
+          BIN_NAME=$(python3 /tmp/get_bin.py)
 
           cp "target/${{ matrix.target }}/release/${BIN_NAME}" "stage/"
           for f in README.md README LICENSE LICENSE-MIT LICENSE-APACHE; do
-            [ -f "$f" ] && cp "$f" "stage/"
+            if [ -f "$f" ]; then
+              cp "$f" "stage/"
+            fi
           done
 
           REF_LABEL="${GITHUB_REF_NAME:-dev}"
