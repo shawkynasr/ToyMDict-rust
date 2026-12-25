@@ -1,31 +1,177 @@
+
 name: macOS CI & Release
 
 on:
   pull_request:
     branches: [main, master]
+
   push:
     tags:
       - "v*"
+
   workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Create a draft GitHub release"
+        type: boolean
+        required: true
+        default: false
+
+      release_tag:
+        description: "Existing release tag (e.g. v1.0.0)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  build-macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: macos-arm64
-            runs-on: macos-latest
-            target: aarch64-apple-darwin
-          - name: macos-x64
-            runs-on: macos-15-intel
-            target: x86_64-apple-darwin
 
-    runs-on: ${{ matrix.runs-on }}
+  # ============================================================
+  # 1. CHECK RELEASE SETTINGS
+  # ============================================================
+
+  check-release:
+    name: Check release settings
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    outputs:
+      create_release: ${{ steps.settings.outputs.create_release }}
+      release_tag: ${{ steps.settings.outputs.release_tag }}
+      ref_label: ${{ steps.settings.outputs.ref_label }}
+      checkout_ref: ${{ steps.settings.outputs.checkout_ref }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate release settings
+        id: settings
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          MANUAL_RELEASE: ${{ inputs.create_release }}
+          MANUAL_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          CREATE_RELEASE=false
+          RELEASE_TAG=""
+          CHECKOUT_REF="$GITHUB_SHA"
+          REF_LABEL="$GITHUB_REF_NAME"
+
+          if [[ "$EVENT_NAME" == "push" &&
+                "$GITHUB_REF" == refs/tags/v* ]]; then
+
+            CREATE_RELEASE=true
+            RELEASE_TAG="$GITHUB_REF_NAME"
+
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" &&
+                  "$MANUAL_RELEASE" == "true" ]]; then
+
+            CREATE_RELEASE=true
+            RELEASE_TAG="$MANUAL_TAG"
+
+            if [[ -z "$RELEASE_TAG" &&
+                  "$GITHUB_REF" == refs/tags/v* ]]; then
+              RELEASE_TAG="$GITHUB_REF_NAME"
+            fi
+
+          fi
+
+          if [[ "$CREATE_RELEASE" == "true" ]]; then
+
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Invalid release tag: $RELEASE_TAG"
+              exit 1
+            fi
+
+            if ! git show-ref --verify --quiet \
+              "refs/tags/$RELEASE_TAG"; then
+              echo "::error::Release tag does not exist."
+              exit 1
+            fi
+
+            CHECKOUT_REF=$(git rev-parse \
+              "refs/tags/${RELEASE_TAG}^{commit}")
+
+            REF_LABEL="$RELEASE_TAG"
+
+          fi
+
+          # Make branch and PR names safe for filenames.
+          REF_LABEL=$(printf '%s' "$REF_LABEL" |
+            sed 's/[^a-zA-Z0-9._+-]/-/g')
+
+          echo "create_release=$CREATE_RELEASE" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "ref_label=$REF_LABEL" >> "$GITHUB_OUTPUT"
+          echo "checkout_ref=$CHECKOUT_REF" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Release settings"
+            echo ""
+            echo "| Setting | Value |"
+            echo "|---|---|"
+            echo "| Event | $EVENT_NAME |"
+            echo "| Create release | $CREATE_RELEASE |"
+            echo "| Release tag | ${RELEASE_TAG:-N/A} |"
+            echo "| Build label | $REF_LABEL |"
+            echo "| Commit | $CHECKOUT_REF |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================
+  # 2. BUILD macOS — APPLE SILICON & INTEL
+  # ============================================================
+
+  build-macos:
+    name: ${{ matrix.name }}
+    needs: check-release
+
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+
+    strategy:
+      fail-fast: false
+
+      matrix:
+        include:
+          - name: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            architecture: arm64
+
+          - name: macos-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            architecture: x86_64
+
+    env:
+      CARGO_TERM_COLOR: always
+      BUILD_TARGET: ${{ matrix.target }}
+      BUILD_NAME: ${{ matrix.name }}
+      REF_LABEL: ${{ needs.check-release.outputs.ref_label }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-release.outputs.checkout_ref }}
+
+      - name: Display runner information
+        shell: bash
+        run: |
+          sw_vers
+          uname -m
+          echo "Target: $BUILD_TARGET"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -37,41 +183,83 @@ jobs:
         with:
           key: macos-${{ matrix.target }}
 
+      - name: Display Rust information
+        run: |
+          rustc --version
+          cargo --version
+
       - name: Run tests
-        run: cargo test --target ${{ matrix.target }}
+        run: cargo test --locked --target "$BUILD_TARGET"
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target "$BUILD_TARGET"
 
-      - name: Package release archive & checksum
+      - name: Package release archive and checksum
         shell: bash
         run: |
           set -euo pipefail
+
           rm -rf stage dist
           mkdir -p stage dist
 
-          cargo metadata --no-deps --format-version 1 > /tmp/cargo_metadata.json
-          cat <<'PY' > /tmp/get_bin.py
+          BIN_NAME=$(cargo metadata \
+            --locked --no-deps --format-version 1 |
+            python3 -c '
           import json
-          with open("/tmp/cargo_metadata.json", encoding="utf-8") as f:
-              data = json.load(f)
-          pkg = data["packages"][0]
-          bins = [t["name"] for t in pkg["targets"] if "bin" in t.get("kind", [])]
-          print(bins[0] if bins else pkg["name"])
-          PY
-          BIN_NAME=$(python3 /tmp/get_bin.py)
+          import sys
 
-          cp "target/${{ matrix.target }}/release/${BIN_NAME}" "stage/"
+          data = json.load(sys.stdin)
+          members = set(data["workspace_default_members"])
+
+          bins = [
+              target["name"]
+              for package in data["packages"]
+              if package["id"] in members
+              for target in package["targets"]
+              if "bin" in target["kind"]
+          ]
+
+          if len(bins) != 1:
+              sys.exit(
+                  "Expected exactly one binary target. "
+                  "Configure the binary name explicitly."
+              )
+
+          print(bins[0])
+          ')
+
+          BINARY="target/$BUILD_TARGET/release/$BIN_NAME"
+
+          if [[ ! -f "$BINARY" ]]; then
+            echo "::error::Release binary not found: $BINARY"
+            exit 1
+          fi
+
+          # Verify binary architecture.
+          file "$BINARY"
+          lipo -verify_arch "${{ matrix.architecture }}" "$BINARY"
+
+          cp "$BINARY" stage/
+          chmod +x "stage/$BIN_NAME"
+
           for f in README.md README LICENSE LICENSE-MIT LICENSE-APACHE; do
-            if [ -f "$f" ]; then
-              cp "$f" "stage/"
+            if [[ -f "$f" ]]; then
+              cp "$f" stage/
             fi
           done
 
-          REF_LABEL="${GITHUB_REF_NAME:-dev}"
-          ARCHIVE="dist/${BIN_NAME}-${REF_LABEL}-${{ matrix.name }}.tar.gz"
-          tar -C stage -czf "$ARCHIVE" .
-          shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+          ARCHIVE="${BIN_NAME}-${REF_LABEL}-${BUILD_NAME}.tar.gz"
+
+          tar -C stage -czf "dist/$ARCHIVE" .
+
+          # Use relative filenames inside checksum files.
+          (
+            cd dist
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+            shasum -a 256 -c "$ARCHIVE.sha256"
+          )
+
+          ls -lh dist/
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -81,13 +269,122 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
           if-no-files-found: error
+          retention-days: 14
 
-      - name: Publish to GitHub Release (on tag push)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  # ============================================================
+  # 3. CREATE DRAFT RELEASE
+  # ============================================================
+
+  release:
+    name: Create draft release
+
+    needs:
+      - check-release
+      - build-macos
+
+    if: >-
+      ${{
+        success() &&
+        needs.check-release.outputs.create_release == 'true'
+      }}
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
         with:
+          pattern: macos-*-artifacts
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          cd release-assets
+
+          archives=(*.tar.gz)
+          checksums=(*.sha256)
+          arm64=(*-macos-arm64.tar.gz)
+          intel=(*-macos-x64.tar.gz)
+
+          if [[ ${#archives[@]} -ne 2 ||
+                ${#checksums[@]} -ne 2 ||
+                ${#arm64[@]} -ne 1 ||
+                ${#intel[@]} -ne 1 ]]; then
+
+            echo "::error::Expected both macOS builds and checksums."
+            exit 1
+          fi
+
+          for archive in "${archives[@]}"; do
+            test -f "$archive.sha256"
+            sha256sum -c "$archive.sha256"
+            tar -tzf "$archive" > /dev/null
+          done
+
+          ls -lh
+
+      - name: Check existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check-release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          if RELEASE_JSON=$(gh release view "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json isDraft 2>/dev/null); then
+
+            IS_DRAFT=$(jq -r '.isDraft' <<< "$RELEASE_JSON")
+
+            if [[ "$IS_DRAFT" != "true" ]]; then
+              echo "::error::A published release already exists."
+              exit 1
+            fi
+
+            echo "Existing draft release will be updated."
+          else
+            echo "A new draft release will be created."
+          fi
+
+      - name: Create or update draft release
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ github.token }}
+          tag_name: ${{ needs.check-release.outputs.release_tag }}
+          name: ${{ needs.check-release.outputs.release_tag }}
+          draft: true
+          prerelease: ${{ contains(needs.check-release.outputs.release_tag, '-') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            dist/*.tar.gz
-            dist/*.sha256
+            release-assets/*.tar.gz
+            release-assets/*.sha256
+
+      - name: Release summary
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.check-release.outputs.release_tag }}
+        run: |
+          {
+            echo "## Draft release created or updated"
+            echo ""
+            echo "**Version:** $RELEASE_TAG"
+            echo ""
+            echo "| Architecture | Status |"
+            echo "|---|---|"
+            echo "| Apple Silicon ARM64 | Passed |"
+            echo "| Intel x86_64 | Passed |"
+            echo "| SHA-256 verification | Passed |"
+            echo ""
+            echo "[View releases](https://github.com/$GITHUB_REPOSITORY/releases)"
+          } >> "$GITHUB_STEP_SUMMARY"
