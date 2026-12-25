@@ -1,4 +1,3 @@
-
 name: macOS CI & Release
 
 on:
@@ -18,7 +17,7 @@ on:
         default: false
 
       release_tag:
-        description: "Existing release tag (e.g. v1.0.0)"
+        description: "New or existing release tag (e.g. v1.0.0)"
         type: string
         required: false
         default: ""
@@ -60,6 +59,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           MANUAL_RELEASE: ${{ inputs.create_release }}
           MANUAL_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
@@ -94,14 +94,25 @@ jobs:
               exit 1
             fi
 
-            if ! git show-ref --verify --quiet \
-              "refs/tags/$RELEASE_TAG"; then
+            if git show-ref --verify --quiet "refs/tags/$RELEASE_TAG"; then
+              CHECKOUT_REF=$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")
+              echo "Using existing tag: $RELEASE_TAG"
+            elif [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              CHECKOUT_REF=$(git rev-parse "${GITHUB_SHA}^{commit}")
+              echo "New release tag: $RELEASE_TAG"
+            else
               echo "::error::Release tag does not exist."
               exit 1
             fi
 
-            CHECKOUT_REF=$(git rev-parse \
-              "refs/tags/${RELEASE_TAG}^{commit}")
+            RELEASES=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases")
+            if ! jq -e --arg tag "$RELEASE_TAG" --arg commit "$CHECKOUT_REF" '
+              all(.[][] | select(.tag_name == $tag);
+                .draft == true and .target_commitish == $commit)
+            ' <<< "$RELEASES" > /dev/null; then
+              echo "::error::Published release or draft with a different/unverified target exists."
+              exit 1
+            fi
 
             REF_LABEL="$RELEASE_TAG"
 
@@ -237,7 +248,14 @@ jobs:
 
           # Verify binary architecture.
           file "$BINARY"
-          lipo -verify_arch "${{ matrix.architecture }}" "$BINARY"
+          EXPECTED_ARCH="${{ matrix.architecture }}"
+          ACTUAL_ARCH="$(lipo "$BINARY" -archs)"
+          echo "Expected architecture: $EXPECTED_ARCH"
+          echo "Detected architecture: $ACTUAL_ARCH"
+          if [[ "$ACTUAL_ARCH" != "$EXPECTED_ARCH" ]]; then
+            echo "::error::Architecture mismatch."
+            exit 1
+          fi
 
           cp "$BINARY" stage/
           chmod +x "stage/$BIN_NAME"
@@ -294,6 +312,10 @@ jobs:
     permissions:
       contents: write
 
+    concurrency:
+      group: rust-release-${{ needs.check-release.outputs.release_tag }}
+      cancel-in-progress: false
+
     steps:
       - name: Download macOS artifacts
         uses: actions/download-artifact@v4
@@ -332,28 +354,45 @@ jobs:
 
           ls -lh
 
-      - name: Check existing release
+      - name: Revalidate release tag and target
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.check-release.outputs.release_tag }}
+          CHECKOUT_REF: ${{ needs.check-release.outputs.checkout_ref }}
         run: |
           set -euo pipefail
 
-          if RELEASE_JSON=$(gh release view "$RELEASE_TAG" \
-            --repo "$GITHUB_REPOSITORY" \
-            --json isDraft 2>/dev/null); then
+          # Resolve lightweight and annotated tags from the remote API.
+          REFS=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG")
+          OBJECT=$(jq -c --arg ref "refs/tags/$RELEASE_TAG" '
+            [.[][] | select(.ref == $ref) | .object] | first // empty
+          ' <<< "$REFS")
 
-            IS_DRAFT=$(jq -r '.isDraft' <<< "$RELEASE_JSON")
-
-            if [[ "$IS_DRAFT" != "true" ]]; then
-              echo "::error::A published release already exists."
+          if [[ -n "$OBJECT" ]]; then
+            TYPE=$(jq -r '.type' <<< "$OBJECT")
+            SHA=$(jq -r '.sha' <<< "$OBJECT")
+            while [[ "$TYPE" == "tag" ]]; do
+              OBJECT=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$SHA" --jq '.object')
+              TYPE=$(jq -r '.type' <<< "$OBJECT")
+              SHA=$(jq -r '.sha' <<< "$OBJECT")
+            done
+            if [[ "$TYPE" != "commit" || "$SHA" != "$CHECKOUT_REF" ]]; then
+              echo "::error::Release tag points to a different target."
               exit 1
             fi
+          elif [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" ]]; then
+            echo "::error::Original release tag no longer exists."
+            exit 1
+          fi
 
-            echo "Existing draft release will be updated."
-          else
-            echo "A new draft release will be created."
+          RELEASES=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases")
+          if ! jq -e --arg tag "$RELEASE_TAG" --arg commit "$CHECKOUT_REF" '
+            all(.[][] | select(.tag_name == $tag);
+              .draft == true and .target_commitish == $commit)
+          ' <<< "$RELEASES" > /dev/null; then
+            echo "::error::Published release or draft with a different/unverified target exists."
+            exit 1
           fi
 
       - name: Create or update draft release
@@ -362,6 +401,7 @@ jobs:
           token: ${{ github.token }}
           tag_name: ${{ needs.check-release.outputs.release_tag }}
           name: ${{ needs.check-release.outputs.release_tag }}
+          target_commitish: ${{ needs.check-release.outputs.checkout_ref }}
           draft: true
           prerelease: ${{ contains(needs.check-release.outputs.release_tag, '-') }}
           generate_release_notes: true
