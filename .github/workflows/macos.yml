@@ -202,91 +202,90 @@ jobs:
       - name: Run tests
         run: cargo test --locked --target "$BUILD_TARGET"
 
-      - name: Build release binary
-        run: cargo build --locked --release --target "$BUILD_TARGET"
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version '^2' --locked
 
-      - name: Package release archive and checksum
+      - name: Prepare macOS bundle configuration
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.check-release.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/icon-env"
+          "$RUNNER_TEMP/icon-env/bin/pip" install Pillow
+          "$RUNNER_TEMP/icon-env/bin/python" - <<'PYICON'
+          from pathlib import Path
+          from PIL import Image
+          import json, os
+
+          root = Path("src-tauri")
+          config = json.loads((root / "tauri.conf.json").read_text())
+          icon = root / "icons/icon.icns"
+          if not icon.exists():
+              source = root / "icons/icon.ico"
+              with Image.open(source) as im:
+                  im.convert("RGBA").save(icon, format="ICNS")
+          override = {"bundle": {"active": True, "targets": ["app"],
+                                 "icon": ["icons/icon.icns"]}}
+          tag = os.environ.get("RELEASE_TAG", "")
+          if tag:
+              override["version"] = tag.removeprefix("v")
+          (root / "ci-macos.conf.json").write_text(json.dumps(override))
+          PYICON
+
+      - name: Build native macOS application
         shell: bash
         run: |
           set -euo pipefail
+          cargo tauri build --target "$BUILD_TARGET" \
+            --config src-tauri/ci-macos.conf.json --bundles app -- --locked
 
-          rm -rf stage dist
-          mkdir -p stage dist
-
-          BIN_NAME=$(cargo metadata \
-            --locked --no-deps --format-version 1 |
-            python3 -c '
-          import json
-          import sys
-
-          data = json.load(sys.stdin)
-          members = set(data["workspace_default_members"])
-
-          bins = [
-              target["name"]
-              for package in data["packages"]
-              if package["id"] in members
-              for target in package["targets"]
-              if "bin" in target["kind"]
-          ]
-
-          if len(bins) != 1:
-              sys.exit(
-                  "Expected exactly one binary target. "
-                  "Configure the binary name explicitly."
-              )
-
-          print(bins[0])
-          ')
-
-          BINARY="target/$BUILD_TARGET/release/$BIN_NAME"
-
-          if [[ ! -f "$BINARY" ]]; then
-            echo "::error::Release binary not found: $BINARY"
-            exit 1
-          fi
-
-          # Verify binary architecture.
+      - name: Verify, sign and package macOS application
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_DIR="target/$BUILD_TARGET/release/bundle/macos"
+          APP="$BUNDLE_DIR/ToyMDict.app"
+          test -d "$APP"
+          plutil -lint "$APP/Contents/Info.plist"
+          EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")
+          BINARY="$APP/Contents/MacOS/$EXEC"
+          test -x "$BINARY"
           file "$BINARY"
           EXPECTED_ARCH="${{ matrix.architecture }}"
           ACTUAL_ARCH="$(lipo "$BINARY" -archs)"
-          echo "Expected architecture: $EXPECTED_ARCH"
-          echo "Detected architecture: $ACTUAL_ARCH"
-          if [[ "$ACTUAL_ARCH" != "$EXPECTED_ARCH" ]]; then
-            echo "::error::Architecture mismatch."
-            exit 1
-          fi
+          echo "Expected: $EXPECTED_ARCH; actual: $ACTUAL_ARCH"
+          [[ "$ACTUAL_ARCH" == "$EXPECTED_ARCH" ]]
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
-          cp "$BINARY" stage/
-          chmod +x "stage/$BIN_NAME"
-
-          for f in README.md README LICENSE LICENSE-MIT LICENSE-APACHE; do
-            if [[ -f "$f" ]]; then
-              cp "$f" stage/
-            fi
+          mkdir -p release-assets
+          ASSET="ToyMDict-${REF_LABEL}-${BUILD_NAME}"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "release-assets/$ASSET.zip"
+          unzip -tq "release-assets/$ASSET.zip"
+          STAGING=$(mktemp -d)
+          trap 'rm -rf "$STAGING"' EXIT
+          ditto "$APP" "$STAGING/ToyMDict.app"
+          ln -s /Applications "$STAGING/Applications"
+          hdiutil create -volname ToyMDict -srcfolder "$STAGING" \
+            -ov -format UDZO "release-assets/$ASSET.dmg"
+          hdiutil verify "release-assets/$ASSET.dmg"
+          cd release-assets
+          for asset in "$ASSET.zip" "$ASSET.dmg"; do
+            shasum -a 256 "$asset" > "$asset.sha256"
+            shasum -a 256 -c "$asset.sha256"
           done
-
-          ARCHIVE="${BIN_NAME}-${REF_LABEL}-${BUILD_NAME}.tar.gz"
-
-          tar -C stage -czf "dist/$ARCHIVE" .
-
-          # Use relative filenames inside checksum files.
-          (
-            cd dist
-            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
-            shasum -a 256 -c "$ARCHIVE.sha256"
-          )
-
-          ls -lh dist/
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}-artifacts
           path: |
-            dist/*.tar.gz
-            dist/*.sha256
+            release-assets/*.zip
+            release-assets/*.dmg
+            release-assets/*.sha256
           if-no-files-found: error
+          compression-level: 0
           retention-days: 14
 
   # ============================================================
@@ -332,25 +331,24 @@ jobs:
 
           cd release-assets
 
-          archives=(*.tar.gz)
-          checksums=(*.sha256)
-          arm64=(*-macos-arm64.tar.gz)
-          intel=(*-macos-x64.tar.gz)
-
-          if [[ ${#archives[@]} -ne 2 ||
-                ${#checksums[@]} -ne 2 ||
-                ${#arm64[@]} -ne 1 ||
-                ${#intel[@]} -ne 1 ]]; then
-
-            echo "::error::Expected both macOS builds and checksums."
-            exit 1
-          fi
-
-          for archive in "${archives[@]}"; do
-            test -f "$archive.sha256"
-            sha256sum -c "$archive.sha256"
-            tar -tzf "$archive" > /dev/null
+          for arch in macos-arm64 macos-x64; do
+            for ext in zip dmg; do
+              matches=(*-"$arch"."$ext")
+              if [[ ${#matches[@]} -ne 1 ]]; then
+                echo "::error::Expected one $arch $ext package."
+                exit 1
+              fi
+              asset="${matches[0]}"
+              test -s "$asset"
+              test -s "$asset.sha256"
+              sha256sum -c "$asset.sha256"
+              if [[ "$ext" == zip ]]; then
+                unzip -tq "$asset"
+              fi
+            done
           done
+          files=(*)
+          [[ ${#files[@]} -eq 8 ]]
 
           ls -lh
 
@@ -407,7 +405,8 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/*.dmg
             release-assets/*.sha256
 
       - name: Release summary
